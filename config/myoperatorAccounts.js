@@ -107,6 +107,7 @@ module.exports = {
       callingSecretKey: '224de6c55a47f688b27e6437899f37f62d8558a6ce51c91eb2fd29a076df21b5',
       callingToken: '1eb646074245a8663c92b1641643bb48',
       wabaKey: 'AI3URYNXo7qYuutedAJGdmUWDtdGe0oOVCG7ocH8vo',
+      wabaPhoneNumberId: '1350552824815686',
       whatsappNumber: '08048582306'
     },
     {
@@ -123,6 +124,7 @@ module.exports = {
       callingSecretKey: '7b67d54d00ab5e3743a3c5221bfbaa317384eaadbcafd36e3609fa928605c56f',
       callingToken: 'bbc213f06a41e70423979397fe8b3bce',
       wabaKey: 'umKmZqYb0f3eFWqWIlIOdh2JyL6RmLBupMAuAEC9kD',
+      wabaPhoneNumberId: '1353657417839445',
       whatsappNumber: '08048582345'
     },
     {
@@ -131,12 +133,15 @@ module.exports = {
       email: 'sales2.essential@gmail.com',
       phone: '9201896600',
       extension: '11',
+      did: '08043678621',
       uuid: '6b058b9a31c01206',
       companyId: '6b056022ca90a200',
       callingXApiKey: 'oomfKA3I2K6TCJYistHyb7sDf0l0F6c8AZro5DJh',
       callingSecretKey: '7b711ec69abfc6a7483a9e026bb15f4ebc3f85c7d514a1b82ba95608cef6a0e8',
       callingToken: '21e31df7e26da2c14d4b65ee30a47541',
-      wabaKey: 'ZzOIJKtELnhtPKfCMWmnX92z7wMhOW5Ci9edVChG3Q'
+      wabaKey: 'ZzOIJKtELnhtPKfCMWmnX92z7wMhOW5Ci9edVChG3Q',
+      wabaPhoneNumberId: '1429501420253171',
+      whatsappNumber: '08043678466'
     },
     {
       accountName: 'Ram Ji Shukla - 10',
@@ -144,12 +149,15 @@ module.exports = {
       email: 'sales23ebs@gmail.com',
       phone: '9131094645',
       extension: '11',
+      did: '08043678623',
       uuid: '6b058caeb6dda754',
       companyId: '6b05605b575b9426',
       callingXApiKey: 'oomfKA3I2K6TCJYistHyb7sDf0l0F6c8AZro5DJh',
       callingSecretKey: 'e5367adbad564e3901600bb8851dc16961bf015946e8f8d7aa535d1f1971c798',
       callingToken: '0b2e0dfcb9b7f81f2597a96df1d60b0a',
-      wabaKey: 'lzWE8BQkH05yIMAkWHk1FABD86YGXeGpoUhzo99rRF'
+      wabaKey: 'lzWE8BQkH05yIMAkWHk1FABD86YGXeGpoUhzo99rRF',
+      wabaPhoneNumberId: '1470545732811183',
+      whatsappNumber: '08043678419'
     }
   ]
 };
