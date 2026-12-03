@@ -124,7 +124,7 @@ class UserService {
     const baseQuery = User.find(query)
       .populate('assignedAgent', 'firstName lastName phoneNumber email')
       .select('-password -fcmToken -shippingAddresses')
-      .sort(filters.trash === 'true' || filters.trash === true ? { deletedAt: -1 } : { createdAt: -1 })
+      .sort(filters.trash === 'true' || filters.trash === true ? { deletedAt: -1 } : { assignedAt: -1, createdAt: -1 })
       .lean();
 
     if (limit > 0) {
