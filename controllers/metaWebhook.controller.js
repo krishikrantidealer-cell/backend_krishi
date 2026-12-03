@@ -275,7 +275,20 @@ async function createOrUpdateProspectUser(data) {
 
   const { firstName, lastName } = splitFullName(data.fullName);
 
-  let user = await User.findOne({ phoneNumber: cleanPhone });
+  const leadgenId = data.metaMeta?.leadgenId ? String(data.metaMeta.leadgenId) : null;
+  const escapedPhone = cleanPhone.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let user = await User.findOne({
+    $or: [
+      { phoneNumber: cleanPhone },
+      ...(leadgenId ? [{ metaLeadId: leadgenId }] : []),
+      { phoneNumber: { $regex: `^${escapedPhone}_deleted_\\d+$` } }
+    ]
+  });
+
+  if (user && user.isDeleted) {
+    console.log(`[Meta Webhook] Skipping already soft-deleted lead: ${cleanPhone} (leadgenId: ${leadgenId || 'none'})`);
+    return null;
+  }
 
   const defaultNote = data.notes || (data.businessType ? `Business Type: ${data.businessType}` : 'Source: Meta Lead Form');
 
