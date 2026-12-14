@@ -275,6 +275,9 @@ class UserService {
       throw new Error('User not found');
     }
 
+    const oldStatus = user.status || '';
+    const oldAssigned = user.assignedAgent ? String(user.assignedAgent) : '';
+
     // Handle Notes History
     if (filteredUpdates.notes && filteredUpdates.notes !== user.notes) {
       const historyItem = {
@@ -282,13 +285,52 @@ class UserService {
         createdAt: new Date(),
         type: updateData.noteType || 'general',
         priority: updateData.notePriority || 'medium',
-        status: user.status || ''
+        status: filteredUpdates.status || user.status || ''
       };
       if (updateData.adminId) historyItem.adminId = updateData.adminId;
       if (updateData.adminName) historyItem.adminName = updateData.adminName;
 
       user.notesHistory = user.notesHistory || [];
       user.notesHistory.push(historyItem);
+    }
+
+    // Auto-log status changes even when notes text was not edited
+    if (filteredUpdates.status && filteredUpdates.status !== oldStatus) {
+      const statusEntry = {
+        title: 'Status Updated',
+        note: `Status changed: ${oldStatus || 'none'} → ${filteredUpdates.status}`,
+        createdAt: new Date(),
+        type: 'status_change',
+        priority: 'medium',
+        status: filteredUpdates.status
+      };
+      if (updateData.adminId) statusEntry.adminId = updateData.adminId;
+      if (updateData.adminName) statusEntry.adminName = updateData.adminName;
+
+      user.notesHistory = user.notesHistory || [];
+      user.notesHistory.push(statusEntry);
+    }
+
+    // Auto-log agent assignment changes
+    if (
+      Object.prototype.hasOwnProperty.call(filteredUpdates, 'assignedAgent') &&
+      String(filteredUpdates.assignedAgent || '') !== oldAssigned
+    ) {
+      const assignEntry = {
+        title: filteredUpdates.assignedAgent ? 'Agent Assigned' : 'Agent Unassigned',
+        note: filteredUpdates.assignedAgent
+          ? `Assigned to sales agent (${filteredUpdates.assignedAgent})`
+          : 'Unassigned from sales agent',
+        createdAt: new Date(),
+        type: 'assignment',
+        priority: 'low',
+        status: filteredUpdates.status || user.status || ''
+      };
+      if (updateData.adminId) assignEntry.adminId = updateData.adminId;
+      if (updateData.adminName) assignEntry.adminName = updateData.adminName;
+
+      user.notesHistory = user.notesHistory || [];
+      user.notesHistory.push(assignEntry);
     }
 
     // Apply updates
@@ -885,6 +927,107 @@ class UserService {
     const totalTeamKycApproved = kycApprovedOnDate.length;
     const totalTeamDeleted = deletedLeadsOnDate.length;
 
+    // Enrich daily agent reporting with Calls, Leads Worked, Untouched New Backlog, and Orders/GMV
+    const CallLog = require('../models/CallLog');
+    const LeadStageEvent = require('../models/LeadStageEvent');
+    const Order = require('../models/Order');
+    const mongoose = require('mongoose');
+    const targetAgentObjId = agentId && mongoose.Types.ObjectId.isValid(agentId)
+      ? new mongoose.Types.ObjectId(agentId)
+      : null;
+
+    const [callAgg, stageAgg, untouchedAgg, orderRows] = await Promise.all([
+      CallLog.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: startOfDay, $lte: endOfDay },
+            agentId: targetAgentObjId ? targetAgentObjId : { $ne: null }
+          }
+        },
+        {
+          $group: {
+            _id: '$agentId',
+            callsTotal: { $sum: 1 },
+            callsAnswered: {
+              $sum: { $cond: [{ $eq: ['$status', 'answered'] }, 1, 0] }
+            },
+            talkSeconds: { $sum: { $ifNull: ['$durationSeconds', 0] } }
+          }
+        }
+      ]),
+      LeadStageEvent.aggregate([
+        {
+          $match: {
+            changedAt: { $gte: startOfDay, $lte: endOfDay },
+            agent: targetAgentObjId ? targetAgentObjId : { $ne: null }
+          }
+        },
+        {
+          $group: {
+            _id: { agent: '$agent', lead: '$lead' }
+          }
+        },
+        {
+          $group: {
+            _id: '$_id.agent',
+            leadsWorkedInDay: { $sum: 1 }
+          }
+        }
+      ]),
+      User.aggregate([
+        {
+          $match: {
+            role: 'user',
+            isDeleted: { $ne: true },
+            kycStatus: { $ne: 'verified' },
+            currentStage: 'New',
+            assignedAgent: targetAgentObjId ? targetAgentObjId : { $ne: null }
+          }
+        },
+        {
+          $group: {
+            _id: '$assignedAgent',
+            untouchedNewCount: { $sum: 1 }
+          }
+        }
+      ]),
+      Order.find({
+        orderStatus: { $ne: 'Cancelled' },
+        status: { $ne: 'cancelled' },
+        $or: [
+          { placedAt: { $gte: startOfDay, $lte: endOfDay } },
+          { placedAt: { $exists: false }, createdAt: { $gte: startOfDay, $lte: endOfDay } }
+        ]
+      })
+        .select('createdBy totalAmount user')
+        .populate('user', 'assignedAgent')
+        .lean()
+    ]);
+
+    const callMap = new Map(callAgg.map(c => [String(c._id), c]));
+    const workedMap = new Map(stageAgg.map(s => [String(s._id), s.leadsWorkedInDay]));
+    const untouchedMap = new Map(untouchedAgg.map(u => [String(u._id), u.untouchedNewCount]));
+    const orderMap = new Map();
+
+    for (const o of orderRows) {
+      const ownerId = o.createdBy
+        ? String(o.createdBy)
+        : (o.user?.assignedAgent ? String(o.user.assignedAgent) : null);
+      if (!ownerId) continue;
+      if (agentId && ownerId !== String(agentId)) continue;
+      const prev = orderMap.get(ownerId) || { ordersInDay: 0, gmvInDay: 0 };
+      prev.ordersInDay += 1;
+      prev.gmvInDay += Number(o.totalAmount || 0);
+      orderMap.set(ownerId, prev);
+    }
+
+    let totalCallsAll = 0;
+    let totalCallsAnswered = 0;
+    let totalLeadsWorked = 0;
+    let totalUntouchedNew = 0;
+    let totalOrdersInDay = 0;
+    let totalGmvInDay = 0;
+
     // Agent breakdown calculation - only include other agents for admins
     let agentBreakdown = [];
     if (!agentId) {
@@ -900,6 +1043,18 @@ class UserService {
           lead => lead.assignedAgent && String(lead.assignedAgent) === agentIdStr
         ).length;
 
+        const cStats = callMap.get(agentIdStr) || { callsTotal: 0, callsAnswered: 0, talkSeconds: 0 };
+        const leadsWorkedInDay = workedMap.get(agentIdStr) || 0;
+        const untouchedNewCount = untouchedMap.get(agentIdStr) || 0;
+        const oStats = orderMap.get(agentIdStr) || { ordersInDay: 0, gmvInDay: 0 };
+
+        totalCallsAll += cStats.callsTotal;
+        totalCallsAnswered += cStats.callsAnswered;
+        totalLeadsWorked += leadsWorkedInDay;
+        totalUntouchedNew += untouchedNewCount;
+        totalOrdersInDay += oStats.ordersInDay;
+        totalGmvInDay += oStats.gmvInDay;
+
         const conversionRate = assignedCount > 0
           ? ((kycApprovedCount / assignedCount) * 100).toFixed(1) + '%'
           : '0.0%';
@@ -912,6 +1067,13 @@ class UserService {
           assignedInDay: assignedCount,
           kycApprovedInDay: kycApprovedCount,
           deletedInDay: deletedCount,
+          callsTotal: cStats.callsTotal,
+          callsAnswered: cStats.callsAnswered,
+          talkSeconds: cStats.talkSeconds,
+          leadsWorkedInDay,
+          untouchedNewCount,
+          ordersInDay: oStats.ordersInDay,
+          gmvInDay: Math.round(oStats.gmvInDay),
           conversionRate
         };
       });
@@ -919,13 +1081,33 @@ class UserService {
 
     let agentStats = null;
     if (agentId) {
+      const aidStr = String(agentId);
+      const cStats = callMap.get(aidStr) || { callsTotal: 0, callsAnswered: 0, talkSeconds: 0 };
+      const leadsWorkedInDay = workedMap.get(aidStr) || 0;
+      const untouchedNewCount = untouchedMap.get(aidStr) || 0;
+      const oStats = orderMap.get(aidStr) || { ordersInDay: 0, gmvInDay: 0 };
+
+      totalCallsAll = cStats.callsTotal;
+      totalCallsAnswered = cStats.callsAnswered;
+      totalLeadsWorked = leadsWorkedInDay;
+      totalUntouchedNew = untouchedNewCount;
+      totalOrdersInDay = oStats.ordersInDay;
+      totalGmvInDay = oStats.gmvInDay;
+
       // Calculate individual stats directly since we filtered assignedLeadsOnDate etc above
       agentStats = {
-        agentId: String(agentId),
+        agentId: aidStr,
         agentName: 'Your Stats',
         assignedInDay: totalTeamAssigned,
         kycApprovedInDay: totalTeamKycApproved,
         deletedInDay: totalTeamDeleted,
+        callsTotal: cStats.callsTotal,
+        callsAnswered: cStats.callsAnswered,
+        talkSeconds: cStats.talkSeconds,
+        leadsWorkedInDay,
+        untouchedNewCount,
+        ordersInDay: oStats.ordersInDay,
+        gmvInDay: Math.round(oStats.gmvInDay),
         conversionRate: totalTeamAssigned > 0
           ? ((totalTeamKycApproved / totalTeamAssigned) * 100).toFixed(1) + '%'
           : '0.0%'
@@ -1010,7 +1192,13 @@ class UserService {
       teamStats: {
         totalAssignedInDay: totalTeamAssigned,
         totalKycApprovedInDay: totalTeamKycApproved,
-        totalDeletedInDay: totalTeamDeleted
+        totalDeletedInDay: totalTeamDeleted,
+        totalCallsInDay: totalCallsAll,
+        totalCallsAnsweredInDay: totalCallsAnswered,
+        totalLeadsWorkedInDay: totalLeadsWorked,
+        totalUntouchedNew: totalUntouchedNew,
+        totalOrdersInDay: totalOrdersInDay,
+        totalGmvInDay: Math.round(totalGmvInDay)
       },
       agentStats: agentStats || {
         agentId: null,
@@ -1018,6 +1206,12 @@ class UserService {
         assignedInDay: totalTeamAssigned,
         kycApprovedInDay: totalTeamKycApproved,
         deletedInDay: totalTeamDeleted,
+        callsTotal: totalCallsAll,
+        callsAnswered: totalCallsAnswered,
+        leadsWorkedInDay: totalLeadsWorked,
+        untouchedNewCount: totalUntouchedNew,
+        ordersInDay: totalOrdersInDay,
+        gmvInDay: Math.round(totalGmvInDay),
         conversionRate: totalTeamAssigned > 0 
           ? ((totalTeamKycApproved / totalTeamAssigned) * 100).toFixed(1) + '%' 
           : '0.0%'
