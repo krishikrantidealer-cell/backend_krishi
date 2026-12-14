@@ -295,6 +295,13 @@ class UserService {
     Object.assign(user, filteredUpdates);
     await user.save();
 
+    if (filteredUpdates.status || filteredUpdates.kycStatus) {
+      try {
+        const attributionService = require('./attribution.service');
+        attributionService.syncStageFromUser(user, updateData.adminId || null).catch(() => {});
+      } catch (_) {}
+    }
+
     return await User.findById(userId).populate('assignedAgent', 'firstName lastName phoneNumber email');
   }
 
@@ -464,6 +471,11 @@ class UserService {
     );
 
     if (!user) throw new Error('User not found');
+
+    try {
+      const attributionService = require('./attribution.service');
+      attributionService.syncStageFromUser(user).catch(() => {});
+    } catch (_) {}
 
     // Trigger Notification safely (Non-blocking background task)
     try {

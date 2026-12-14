@@ -284,6 +284,64 @@ class AttributionService {
   }
 
   /**
+   * Monotonically sync user.currentStage from sales status / KYC state
+   * without downgrading higher lifecycle milestones (KYC verified / Orders).
+   */
+  async syncStageFromUser(user, agentId = null) {
+    if (!user || !user._id) return null;
+    try {
+      const rank = {
+        'New': 1,
+        'Contacted': 2,
+        'Interested': 3,
+        'KYC submitted': 4,
+        'KYC verified': 5,
+        'First order': 6,
+        'Repeat order': 7
+      };
+
+      const currentRank = rank[user.currentStage] || 0;
+      const kyc = String(user.kycStatus || '').toLowerCase();
+      const sales = String(user.status || '').toLowerCase().trim();
+
+      let targetStage = null;
+      if (kyc === 'verified' || user.isKycComplete === true) {
+        targetStage = 'KYC verified';
+      } else if (kyc === 'submitted' || kyc === 'processing') {
+        targetStage = 'KYC submitted';
+      } else if (sales === 'lost' || sales === 'connected but not intrested' || sales === 'not interested') {
+        if (currentRank < 5) targetStage = 'Disqualified';
+      } else if (sales === 'intrested' || sales === 'interested' || sales === 'negotiation' || sales === 'quotation sent') {
+        targetStage = 'Interested';
+      } else if (
+        sales === 'follow-up' ||
+        sales === 'call not picked' ||
+        sales === 'customer busy' ||
+        sales === 'call switch off' ||
+        sales === 'kyc pending'
+      ) {
+        targetStage = 'Contacted';
+      }
+
+      if (!targetStage) return null;
+      if (targetStage !== 'Disqualified' && currentRank >= (rank[targetStage] || 0)) {
+        return null;
+      }
+      if (user.currentStage === targetStage) return null;
+
+      return await this.recordStageEvent({
+        user,
+        stage: targetStage,
+        agentId: agentId || undefined,
+        metadata: { source: 'crm_sync', salesStatus: user.status, kycStatus: user.kycStatus }
+      });
+    } catch (err) {
+      console.error('[Attribution] syncStageFromUser error:', err.message);
+      return null;
+    }
+  }
+
+  /**
    * Send CRM / Business Messaging conversion stage back to Meta CAPI.
    */
   async sendMetaCapiEvent({ user, stage, metadata = {} }) {
