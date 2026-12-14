@@ -627,7 +627,7 @@ class OrderService {
         }
       })
       .populate('createdBy', 'firstName lastName phoneNumber email')
-      .populate('items.product', 'title name slug price unit sku images thumbnail')
+      .populate('items.product', 'title name slug price unit sku thumbnail')
       .sort({ createdAt: -1 })
       .lean();
   }
