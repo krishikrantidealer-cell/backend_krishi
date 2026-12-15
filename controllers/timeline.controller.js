@@ -372,6 +372,25 @@ const getCustomerTimeline = async (req, res) => {
       });
     }
 
+    // Resolve any raw ObjectIds in auditLogs (e.g., assignedAgent) to agent names
+    const auditAgentIds = [];
+    for (const log of auditLogs) {
+      const a = log.changes?.after?.assignedAgent;
+      if (a && /^[0-9a-fA-F]{24}$/.test(String(a)) && !log.changes?.after?.assignedAgentName) {
+        auditAgentIds.push(String(a));
+      }
+    }
+    const agentNameMap = new Map();
+    if (auditAgentIds.length > 0) {
+      const agentDocs = await User.find({ _id: { $in: [...new Set(auditAgentIds)] } })
+        .select('firstName lastName')
+        .lean();
+      for (const ag of agentDocs) {
+        const nm = `${ag.firstName || ''} ${ag.lastName || ''}`.trim();
+        if (nm) agentNameMap.set(String(ag._id), nm);
+      }
+    }
+
     // Admin Audit Logs (KYC approvals/rejections, upgrades, soft-deletes, etc.)
     for (const log of auditLogs) {
       const adminName = log.adminId
@@ -384,7 +403,9 @@ const getCustomerTimeline = async (req, res) => {
         if (after.status) summaryParts.push(`Status: ${after.status}`);
         if (after.kycStatus) summaryParts.push(`KYC: ${after.kycStatus}`);
         if (after.assignedAgentName || after.assignedAgent) {
-          summaryParts.push(`Agent: ${after.assignedAgentName || after.assignedAgent}`);
+          const rawAg = after.assignedAgentName || after.assignedAgent;
+          const resolvedAg = agentNameMap.get(String(rawAg)) || rawAg;
+          summaryParts.push(`Agent: ${resolvedAg}`);
         }
         if (summaryParts.length > 0) auditSubtitle = summaryParts.join(' • ');
       }
