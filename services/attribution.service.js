@@ -257,6 +257,12 @@ class AttributionService {
         user.firstOrderAt = new Date();
         modified = true;
       }
+      if (stage === 'First order' || stage === 'Repeat order') {
+        user.lastOrderAt = new Date();
+        modified = true;
+      }
+      user.lastActivityAt = new Date();
+      modified = true;
       if (modified && typeof user.save === 'function') {
         await user.save();
       }

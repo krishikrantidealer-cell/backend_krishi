@@ -254,7 +254,8 @@ class UserService {
       'isAvailableForCalls',
       'notesHistory',
       'noteType',
-      'notePriority'
+      'notePriority',
+      'nextFollowUpAt'
     ];
     const filteredUpdates = {};
 
@@ -335,6 +336,14 @@ class UserService {
 
     // Apply updates
     Object.assign(user, filteredUpdates);
+    if (
+      filteredUpdates.status ||
+      filteredUpdates.notes ||
+      Object.prototype.hasOwnProperty.call(filteredUpdates, 'assignedAgent') ||
+      Object.prototype.hasOwnProperty.call(filteredUpdates, 'nextFollowUpAt')
+    ) {
+      user.lastActivityAt = new Date();
+    }
     await user.save();
 
     if (filteredUpdates.status || filteredUpdates.kycStatus) {
@@ -1177,6 +1186,151 @@ class UserService {
       ...(agentId ? { assignedAgent: agentId } : {})
     });
 
+    // Lifecycle Funnel, SLA Alerts & Velocity (all-time / rolling 30d)
+    const now = new Date();
+    const cutoff24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const cutoff48h = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const cutoff30d = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const todayStart = new Date(now);
+    todayStart.setHours(0, 0, 0, 0);
+    const todayEnd = new Date(now);
+    todayEnd.setHours(23, 59, 59, 999);
+
+    const agentScopeFilter = targetAgentObjId ? { assignedAgent: targetAgentObjId } : {};
+
+    const [
+      funnelAgg,
+      untouchedNewOver24h,
+      stalledLeadsOver48h,
+      dueFollowUpsToday,
+      overdueFollowUps,
+      dormantDealers30d,
+      velocityUsers,
+      firstContactEvents
+    ] = await Promise.all([
+      User.aggregate([
+        { $match: { role: 'user', isDeleted: { $ne: true }, ...agentScopeFilter } },
+        { $group: { _id: { $ifNull: ['$currentStage', 'New'] }, count: { $sum: 1 } } }
+      ]),
+      User.countDocuments({
+        role: 'user',
+        isDeleted: { $ne: true },
+        kycStatus: { $ne: 'verified' },
+        currentStage: 'New',
+        createdAt: { $lt: cutoff24h },
+        ...agentScopeFilter
+      }),
+      User.countDocuments({
+        role: 'user',
+        isDeleted: { $ne: true },
+        kycStatus: { $ne: 'verified' },
+        currentStage: { $in: ['Contacted', 'Interested', 'KYC submitted'] },
+        $or: [
+          { lastActivityAt: { $lt: cutoff48h } },
+          { lastActivityAt: null, updatedAt: { $lt: cutoff48h } }
+        ],
+        ...agentScopeFilter
+      }),
+      User.countDocuments({
+        role: 'user',
+        isDeleted: { $ne: true },
+        nextFollowUpAt: { $gte: todayStart, $lte: todayEnd },
+        ...agentScopeFilter
+      }),
+      User.countDocuments({
+        role: 'user',
+        isDeleted: { $ne: true },
+        nextFollowUpAt: { $lt: todayStart },
+        ...agentScopeFilter
+      }),
+      User.countDocuments({
+        role: 'user',
+        isDeleted: { $ne: true },
+        kycStatus: 'verified',
+        $or: [
+          { lastOrderAt: { $lt: cutoff30d } },
+          { lastOrderAt: null, firstOrderAt: { $lt: cutoff30d } },
+          { lastOrderAt: null, firstOrderAt: null, kycApprovedAt: { $lt: cutoff30d } }
+        ],
+        ...agentScopeFilter
+      }),
+      User.find({
+        role: 'user',
+        isDeleted: { $ne: true },
+        kycApprovedAt: { $gte: cutoff30d },
+        ...agentScopeFilter
+      })
+        .select('createdAt kycApprovedAt firstOrderAt')
+        .limit(500)
+        .lean(),
+      LeadStageEvent.aggregate([
+        { $match: { stage: 'Contacted', changedAt: { $gte: cutoff30d } } },
+        { $sort: { changedAt: 1 } },
+        { $group: { _id: '$lead', firstContactAt: { $first: '$changedAt' } } },
+        { $limit: 500 },
+        {
+          $lookup: {
+            from: 'users',
+            localField: '_id',
+            foreignField: '_id',
+            as: 'u'
+          }
+        },
+        { $unwind: '$u' },
+        ...(targetAgentObjId ? [{ $match: { 'u.assignedAgent': targetAgentObjId } }] : []),
+        { $project: { createdAt: '$u.createdAt', firstContactAt: 1 } }
+      ])
+    ]);
+
+    const funnelCounts = {
+      New: 0,
+      Contacted: 0,
+      Interested: 0,
+      'KYC submitted': 0,
+      'KYC verified': 0,
+      'First order': 0,
+      'Repeat order': 0,
+      Disqualified: 0
+    };
+    for (const row of funnelAgg) {
+      if (row._id && Object.prototype.hasOwnProperty.call(funnelCounts, row._id)) {
+        funnelCounts[row._id] = row.count;
+      }
+    }
+
+    let respSumHrs = 0;
+    let respCount = 0;
+    for (const ev of firstContactEvents) {
+      if (ev.createdAt && ev.firstContactAt) {
+        const hrs = (new Date(ev.firstContactAt) - new Date(ev.createdAt)) / (1000 * 60 * 60);
+        if (hrs >= 0 && hrs <= 720) {
+          respSumHrs += hrs;
+          respCount++;
+        }
+      }
+    }
+
+    let kycSumDays = 0;
+    let kycCount = 0;
+    let actSumDays = 0;
+    let actCount = 0;
+    for (const u of velocityUsers) {
+      if (u.createdAt && u.kycApprovedAt) {
+        const d = (new Date(u.kycApprovedAt) - new Date(u.createdAt)) / (1000 * 60 * 60 * 24);
+        if (d >= 0 && d <= 365) {
+          kycSumDays += d;
+          kycCount++;
+        }
+      }
+      if (u.kycApprovedAt && u.firstOrderAt) {
+        const d = (new Date(u.firstOrderAt) - new Date(u.kycApprovedAt)) / (1000 * 60 * 60 * 24);
+        if (d >= 0 && d <= 365) {
+          actSumDays += d;
+          actCount++;
+        }
+      }
+    }
+
     return {
       date: targetDateStr,
       totalAllTimeUnassignedLeads,
@@ -1189,6 +1343,19 @@ class UserService {
       totalRegisteredToday,          // ALL who joined today (active + deleted)
       registeredTodayNowDeleted,     // Subset of above who are soft-deleted
       activeRegisteredToday: totalRegisteredToday - registeredTodayNowDeleted,
+      funnelCounts,
+      slaAlerts: {
+        untouchedNewOver24h,
+        stalledLeadsOver48h,
+        dueFollowUpsToday,
+        overdueFollowUps,
+        dormantDealers30d
+      },
+      velocity: {
+        avgFirstResponseHours: respCount > 0 ? Number((respSumHrs / respCount).toFixed(1)) : null,
+        avgLeadToDealerDays: kycCount > 0 ? Number((kycSumDays / kycCount).toFixed(1)) : null,
+        avgActivationDays: actCount > 0 ? Number((actSumDays / actCount).toFixed(1)) : null
+      },
       teamStats: {
         totalAssignedInDay: totalTeamAssigned,
         totalKycApprovedInDay: totalTeamKycApproved,

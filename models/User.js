@@ -239,6 +239,18 @@ const userSchema = new mongoose.Schema({
   firstOrderAt: {
     type: Date
   },
+  lastOrderAt: {
+    type: Date,
+    index: true
+  },
+  lastActivityAt: {
+    type: Date,
+    index: true
+  },
+  nextFollowUpAt: {
+    type: Date,
+    index: true
+  },
   deepLinkUrl: {
     type: String,
     default: null
