@@ -7,6 +7,7 @@ const Order = require('../models/Order');
 const Event = require('../models/Event');
 const LeadStageEvent = require('../models/LeadStageEvent');
 const Estimate = require('../models/Estimate');
+const AuditLog = require('../models/AuditLog');
 
 const normalizePhoneDigits = (raw) => {
   if (!raw) return '';
@@ -82,12 +83,13 @@ const getCustomerTimeline = async (req, res) => {
       ...(user?.email ? [user.email] : [])
     ];
 
-    const orderQuery = user?._id
-      ? { user: user._id }
-      : (phoneVariants.length ? { 'customer.phone': { $in: phoneVariants } } : null);
+    const orderClauses = [];
+    if (user?._id) orderClauses.push({ user: user._id });
+    if (phoneVariants.length) orderClauses.push({ phoneNumber: { $in: phoneVariants } });
+    const orderQuery = orderClauses.length ? { $or: orderClauses } : null;
 
     // 2. Fetch all timeline sources in parallel
-    const [callLogs, contact, stageEvents, orders, estimates, appEvents] = await Promise.all([
+    const [callLogs, contact, stageEvents, orders, estimates, appEvents, auditLogs] = await Promise.all([
       cleanPhone
         ? CallLog.find({ customerPhone: { $regex: cleanPhone } })
             .populate('agentId', 'firstName lastName')
@@ -108,8 +110,8 @@ const getCustomerTimeline = async (req, res) => {
       orderQuery
         ? Order.find(orderQuery).sort({ createdAt: -1 }).limit(25).lean()
         : Promise.resolve([]),
-      phoneVariants.length
-        ? Estimate.find({ clientPhone: { $in: phoneVariants } })
+      cleanPhone
+        ? Estimate.find({ clientPhone: { $regex: cleanPhone } })
             .populate('createdBy', 'firstName lastName')
             .sort({ createdAt: -1 })
             .limit(20)
@@ -120,11 +122,25 @@ const getCustomerTimeline = async (req, res) => {
             $or: [
               { user: { $in: eventIdentifiers } },
               { 'payload.targetUserId': { $in: eventIdentifiers } },
-              { 'payload.targetPhone': { $in: eventIdentifiers } }
+              { 'payload.userId': { $in: eventIdentifiers } },
+              { 'payload.leadId': { $in: eventIdentifiers } },
+              { 'payload.dealerId': { $in: eventIdentifiers } },
+              { 'payload.targetPhone': { $in: eventIdentifiers } },
+              { 'payload.dealerPhone': { $in: eventIdentifiers } },
+              { 'payload.targetEmail': { $in: eventIdentifiers } },
+              { 'payload.dealerEmail': { $in: eventIdentifiers } },
+              { 'payload.userEmail': { $in: eventIdentifiers } }
             ]
           })
             .sort({ timestamp: -1 })
             .limit(50)
+            .lean()
+        : Promise.resolve([]),
+      user?._id
+        ? AuditLog.find({ targetId: user._id })
+            .populate('adminId', 'firstName lastName')
+            .sort({ timestamp: -1 })
+            .limit(25)
             .lean()
         : Promise.resolve([])
     ]);
@@ -313,6 +329,26 @@ const getCustomerTimeline = async (req, res) => {
         agentName: 'Mobile App',
         details: {
           eventType: ev.eventType
+        }
+      });
+    }
+
+    // Admin Audit Logs (KYC approvals/rejections, upgrades, soft-deletes, etc.)
+    for (const log of auditLogs) {
+      const adminName = log.adminId
+        ? `${log.adminId.firstName || ''} ${log.adminId.lastName || ''}`.trim()
+        : (log.adminEmail || 'Admin');
+      timelineItems.push({
+        id: `audit_${log._id}`,
+        type: 'lifecycle',
+        title: `Admin Action: ${(log.action || 'UPDATED').replace(/_/g, ' ')}`,
+        subtitle: log.targetModel ? `Target: ${log.targetModel}` : 'System audit event',
+        timestamp: log.timestamp || log.createdAt,
+        agentName: adminName || 'Admin',
+        status: log.action,
+        details: {
+          action: log.action,
+          changes: log.changes
         }
       });
     }
