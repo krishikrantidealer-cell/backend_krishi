@@ -83,35 +83,41 @@ const getCustomerTimeline = async (req, res) => {
       ...(user?.email ? [user.email] : [])
     ];
 
-    const orderClauses = [];
-    if (user?._id) orderClauses.push({ user: user._id });
-    if (phoneVariants.length) orderClauses.push({ phoneNumber: { $in: phoneVariants } });
-    const orderQuery = orderClauses.length ? { $or: orderClauses } : null;
+    const orderQuery = user?._id
+      ? { user: user._id }
+      : (phoneVariants.length ? { phoneNumber: { $in: phoneVariants } } : null);
 
-    // 2. Fetch all timeline sources in parallel
-    const [callLogs, contact, stageEvents, orders, estimates, appEvents, auditLogs] = await Promise.all([
-      cleanPhone
-        ? CallLog.find({ customerPhone: { $regex: cleanPhone } })
+    // 2. Fetch all timeline sources in parallel using indexed queries only
+    const [callLogs, conversation, stageEvents, orders, estimates, appEvents, auditLogs] = await Promise.all([
+      phoneVariants.length
+        ? CallLog.find({ customerPhone: { $in: phoneVariants }, isDeleted: { $ne: true } })
+            .select('direction status durationSeconds userDisposition followUpDate notes callSummary recordingUrl createdAt agentId')
             .populate('agentId', 'firstName lastName')
             .sort({ createdAt: -1 })
             .limit(40)
             .lean()
         : Promise.resolve([]),
       phoneVariants.length
-        ? Contact.findOne({ phone: { $in: phoneVariants } }).lean()
+        ? Conversation.findOne({ contactPhone: { $in: phoneVariants } }).select('_id').lean()
         : Promise.resolve(null),
       user?._id
         ? LeadStageEvent.find({ lead: user._id })
+            .select('stage dispositionReason metadata capiSent changedAt createdAt agent')
             .populate('agent', 'firstName lastName')
             .sort({ changedAt: -1 })
             .limit(40)
             .lean()
         : Promise.resolve([]),
       orderQuery
-        ? Order.find(orderQuery).sort({ createdAt: -1 }).limit(25).lean()
+        ? Order.find(orderQuery)
+            .select('orderId totalAmount orderStatus paymentMethod paymentStatus items createdAt')
+            .sort({ createdAt: -1 })
+            .limit(25)
+            .lean()
         : Promise.resolve([]),
-      cleanPhone
-        ? Estimate.find({ clientPhone: { $regex: cleanPhone } })
+      phoneVariants.length
+        ? Estimate.find({ clientPhone: { $in: phoneVariants } })
+            .select('estimateNo grandTotal totalQty status items createdAt createdBy')
             .populate('createdBy', 'firstName lastName')
             .sort({ createdAt: -1 })
             .limit(20)
@@ -122,22 +128,19 @@ const getCustomerTimeline = async (req, res) => {
             $or: [
               { user: { $in: eventIdentifiers } },
               { 'payload.targetUserId': { $in: eventIdentifiers } },
-              { 'payload.userId': { $in: eventIdentifiers } },
               { 'payload.leadId': { $in: eventIdentifiers } },
               { 'payload.dealerId': { $in: eventIdentifiers } },
-              { 'payload.targetPhone': { $in: eventIdentifiers } },
-              { 'payload.dealerPhone': { $in: eventIdentifiers } },
-              { 'payload.targetEmail': { $in: eventIdentifiers } },
-              { 'payload.dealerEmail': { $in: eventIdentifiers } },
-              { 'payload.userEmail': { $in: eventIdentifiers } }
+              { 'payload.targetPhone': { $in: eventIdentifiers } }
             ]
           })
+            .select('eventType details description timestamp createdAt')
             .sort({ timestamp: -1 })
             .limit(50)
             .lean()
         : Promise.resolve([]),
       user?._id
         ? AuditLog.find({ targetId: user._id })
+            .select('action targetModel changes timestamp createdAt adminId adminEmail')
             .populate('adminId', 'firstName lastName')
             .sort({ timestamp: -1 })
             .limit(25)
@@ -145,17 +148,23 @@ const getCustomerTimeline = async (req, res) => {
         : Promise.resolve([])
     ]);
 
-    // Fetch WhatsApp messages if contact & conversation exist
+    // Fetch WhatsApp messages if conversation exists (fallback to Contact lookup only if needed)
     let messages = [];
-    if (contact) {
-      const conversation = await Conversation.findOne({ contactId: contact._id }).lean();
-      if (conversation) {
-        messages = await Message.find({ conversationId: conversation._id })
-          .populate('sentBy', 'firstName lastName')
-          .sort({ createdAt: -1 })
-          .limit(40)
-          .lean();
+    let resolvedConvId = conversation?._id || null;
+    if (!resolvedConvId && phoneVariants.length) {
+      const contact = await Contact.findOne({ phone: { $in: phoneVariants } }).select('_id').lean();
+      if (contact) {
+        const conv = await Conversation.findOne({ contactId: contact._id }).select('_id').lean();
+        resolvedConvId = conv?._id || null;
       }
+    }
+    if (resolvedConvId) {
+      messages = await Message.find({ conversationId: resolvedConvId })
+        .select('direction status content mediaUrl type createdAt sentBy')
+        .populate('sentBy', 'firstName lastName')
+        .sort({ createdAt: -1 })
+        .limit(40)
+        .lean();
     }
 
     const timelineItems = [];
