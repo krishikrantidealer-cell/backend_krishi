@@ -133,7 +133,7 @@ const getCustomerTimeline = async (req, res) => {
               { 'payload.targetPhone': { $in: eventIdentifiers } }
             ]
           })
-            .select('eventType details description timestamp createdAt')
+            .select('user eventType details description payload timestamp createdAt')
             .sort({ timestamp: -1 })
             .limit(50)
             .lean()
@@ -327,17 +327,47 @@ const getCustomerTimeline = async (req, res) => {
       });
     }
 
-    // App Telemetry Events
+    // App Telemetry & Staff Events
+    const staffEventSet = new Set([
+      'profile_view', 'assign_agent', 'bulk_assign_agent', 'update_dealer_status',
+      'update_lead_status', 'add_dealer_note', 'add_lead_note', 'note_added',
+      'toggle_block', 'edit_dealer', 'edit_lead', 'delete_lead', 'delete_dealer',
+      'kyc_verified', 'kyc_rejected', 'kyc_status_updated', 'lead_converted',
+      'call_logged', 'whatsapp_message_sent', 'order_created_by_agent',
+      'estimate_created', 'estimate_shared', 'permanent_delete_user', 'restore_user'
+    ]);
+
     for (const ev of appEvents) {
+      const p = ev.payload || {};
+      const evType = (ev.eventType || '').toLowerCase();
+      const isStaff = staffEventSet.has(evType) || Boolean(p.performedBy || p.actorRole === 'admin' || p.actorRole === 'sales');
+      const actor = p.performedBy || p.actor || (isStaff && ev.user ? ev.user : 'Customer App');
+
+      const prettyEvent = ev.eventType ? ev.eventType.replace(/_/g, ' ').toUpperCase() : 'USER ACTIVITY';
+      let title = isStaff ? `Panel Action: ${prettyEvent}` : `App Event: ${prettyEvent}`;
+      if (evType === 'profile_view') {
+        title = `Profile Viewed by ${actor}`;
+      }
+
+      const parts = [];
+      if (ev.details) parts.push(ev.details);
+      else if (ev.description) parts.push(ev.description);
+      if (p.productName || p.name) parts.push(`Product: ${p.productName || p.name}`);
+      if (p.searchQuery || p.query) parts.push(`Search: "${p.searchQuery || p.query}"`);
+      if (p.totalAmount || p.amount) parts.push(`Amount: ₹${p.totalAmount || p.amount}`);
+      if (p.journeyPath) parts.push(`Journey: ${p.journeyPath}`);
+
       timelineItems.push({
         id: `event_${ev._id}`,
-        type: 'telemetry',
-        title: `App Event: ${ev.eventType ? ev.eventType.replace(/_/g, ' ').toUpperCase() : 'User Activity'}`,
-        subtitle: ev.details || ev.description || '',
+        type: isStaff ? 'lifecycle' : 'telemetry',
+        title,
+        subtitle: parts.join(' • '),
         timestamp: ev.timestamp || ev.createdAt,
-        agentName: 'Mobile App',
+        agentName: actor,
         details: {
-          eventType: ev.eventType
+          eventType: ev.eventType,
+          isStaff,
+          journeyPath: p.journeyPath
         }
       });
     }
@@ -347,11 +377,22 @@ const getCustomerTimeline = async (req, res) => {
       const adminName = log.adminId
         ? `${log.adminId.firstName || ''} ${log.adminId.lastName || ''}`.trim()
         : (log.adminEmail || 'Admin');
+      let auditSubtitle = log.targetModel ? `Target: ${log.targetModel}` : 'System audit event';
+      const after = log.changes?.after;
+      if (after && typeof after === 'object') {
+        const summaryParts = [];
+        if (after.status) summaryParts.push(`Status: ${after.status}`);
+        if (after.kycStatus) summaryParts.push(`KYC: ${after.kycStatus}`);
+        if (after.assignedAgentName || after.assignedAgent) {
+          summaryParts.push(`Agent: ${after.assignedAgentName || after.assignedAgent}`);
+        }
+        if (summaryParts.length > 0) auditSubtitle = summaryParts.join(' • ');
+      }
       timelineItems.push({
         id: `audit_${log._id}`,
         type: 'lifecycle',
         title: `Admin Action: ${(log.action || 'UPDATED').replace(/_/g, ' ')}`,
-        subtitle: log.targetModel ? `Target: ${log.targetModel}` : 'System audit event',
+        subtitle: auditSubtitle,
         timestamp: log.timestamp || log.createdAt,
         agentName: adminName || 'Admin',
         status: log.action,
@@ -385,7 +426,10 @@ const getCustomerTimeline = async (req, res) => {
       }
     }
 
-    const latestItem = timelineItems[0] || null;
+    const latestItem =
+      timelineItems.find((i) => i.details?.eventType !== 'profile_view') ||
+      timelineItems[0] ||
+      null;
     const assignedAgentName = user?.assignedAgent
       ? `${user.assignedAgent.firstName || ''} ${user.assignedAgent.lastName || ''}`.trim()
       : null;
