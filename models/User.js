@@ -347,7 +347,7 @@ const userSchema = new mongoose.Schema({
     timestamp: { type: String },
     type: {
       type: String,
-      enum: ['general', 'call', 'meeting', 'followup', 'quote', 'issue', 'call_disposition'],
+      enum: ['general', 'call', 'meeting', 'followup', 'quote', 'issue', 'call_disposition', 'status_change', 'assignment'],
       default: 'general'
     },
     priority: {
