@@ -5,10 +5,22 @@ const Contact = require('../models/Contact');
 const User = require('../models/User');
 const Order = require('../models/Order');
 const Event = require('../models/Event');
+const LeadStageEvent = require('../models/LeadStageEvent');
+const Estimate = require('../models/Estimate');
+
+const normalizePhoneDigits = (raw) => {
+  if (!raw) return '';
+  const digits = String(raw).replace(/\D/g, '');
+  return digits.length > 10 && digits.startsWith('91') ? digits.slice(2) : digits;
+};
+
+const buildPhoneVariants = (cleanPhone) =>
+  cleanPhone ? [cleanPhone, `91${cleanPhone}`, `+91${cleanPhone}`] : [];
 
 /**
- * Customer 360° Unified Timeline Aggregator (Feature #2)
- * Aggregates Calls, WhatsApp Messages, Notes, Orders, and Telemetry Events chronologically.
+ * Customer 360° Unified Timeline Aggregator
+ * Aggregates Lifecycle/Stage milestones, Status & Assignment changes, Calls,
+ * WhatsApp Messages, Notes, Orders, Estimates, and App Telemetry chronologically.
  */
 const getCustomerTimeline = async (req, res) => {
   try {
@@ -21,28 +33,33 @@ const getCustomerTimeline = async (req, res) => {
       });
     }
 
-    const cleanPhone = phone ? phone.replace(/\D/g, '').replace(/^91/, '') : '';
-
-    const phoneVariants = cleanPhone ? [
-      cleanPhone,
-      `91${cleanPhone}`,
-      `+91${cleanPhone}`
-    ] : [];
+    let cleanPhone = normalizePhoneDigits(phone);
+    let phoneVariants = buildPhoneVariants(cleanPhone);
 
     // 1. Fetch User Profile
     let user = null;
     if (userId) {
-      user = await User.findById(userId).populate('assignedAgent', 'firstName lastName email phoneNumber');
+      user = await User.findById(userId)
+        .populate('assignedAgent', 'firstName lastName email phoneNumber')
+        .lean();
     } else if (cleanPhone) {
       user = await User.findOne({
         $or: [
           { phoneNumber: { $in: phoneVariants } },
           { phone: { $in: phoneVariants } }
         ]
-      }).populate('assignedAgent', 'firstName lastName email phoneNumber');
+      })
+        .populate('assignedAgent', 'firstName lastName email phoneNumber')
+        .lean();
     }
 
-    // Role Security: If sales rep, ensure they have access if assigned (Unassigned customers are strictly for Admin)
+    // Derive phone from user record when only userId was supplied
+    if (!cleanPhone && user) {
+      cleanPhone = normalizePhoneDigits(user.phoneNumber || user.phone);
+      phoneVariants = buildPhoneVariants(cleanPhone);
+    }
+
+    // Role Security: sales reps may only view timelines for their own assigned leads/dealers
     if (req.user.role === 'sales') {
       if (!user || !user.assignedAgent) {
         return res.status(403).json({
@@ -59,155 +76,274 @@ const getCustomerTimeline = async (req, res) => {
       }
     }
 
+    const eventIdentifiers = [
+      ...phoneVariants,
+      ...(user?._id ? [user._id.toString()] : []),
+      ...(user?.email ? [user.email] : [])
+    ];
+
+    const orderQuery = user?._id
+      ? { user: user._id }
+      : (phoneVariants.length ? { 'customer.phone': { $in: phoneVariants } } : null);
+
+    // 2. Fetch all timeline sources in parallel
+    const [callLogs, contact, stageEvents, orders, estimates, appEvents] = await Promise.all([
+      cleanPhone
+        ? CallLog.find({ customerPhone: { $regex: cleanPhone } })
+            .populate('agentId', 'firstName lastName')
+            .sort({ createdAt: -1 })
+            .limit(40)
+            .lean()
+        : Promise.resolve([]),
+      phoneVariants.length
+        ? Contact.findOne({ phone: { $in: phoneVariants } }).lean()
+        : Promise.resolve(null),
+      user?._id
+        ? LeadStageEvent.find({ lead: user._id })
+            .populate('agent', 'firstName lastName')
+            .sort({ changedAt: -1 })
+            .limit(40)
+            .lean()
+        : Promise.resolve([]),
+      orderQuery
+        ? Order.find(orderQuery).sort({ createdAt: -1 }).limit(25).lean()
+        : Promise.resolve([]),
+      phoneVariants.length
+        ? Estimate.find({ clientPhone: { $in: phoneVariants } })
+            .populate('createdBy', 'firstName lastName')
+            .sort({ createdAt: -1 })
+            .limit(20)
+            .lean()
+        : Promise.resolve([]),
+      eventIdentifiers.length
+        ? Event.find({
+            $or: [
+              { user: { $in: eventIdentifiers } },
+              { 'payload.targetUserId': { $in: eventIdentifiers } },
+              { 'payload.targetPhone': { $in: eventIdentifiers } }
+            ]
+          })
+            .sort({ timestamp: -1 })
+            .limit(50)
+            .lean()
+        : Promise.resolve([])
+    ]);
+
+    // Fetch WhatsApp messages if contact & conversation exist
+    let messages = [];
+    if (contact) {
+      const conversation = await Conversation.findOne({ contactId: contact._id }).lean();
+      if (conversation) {
+        messages = await Message.find({ conversationId: conversation._id })
+          .populate('sentBy', 'firstName lastName')
+          .sort({ createdAt: -1 })
+          .limit(40)
+          .lean();
+      }
+    }
+
     const timelineItems = [];
 
-    // 2. Fetch Call Logs
-    const callQuery = {};
-    if (cleanPhone) {
-      callQuery.customerPhone = { $regex: cleanPhone };
+    // Lead / Account creation milestone
+    if (user?.createdAt) {
+      const sourceLabel = user.source || user.registrationSource || 'Direct';
+      timelineItems.push({
+        id: `lifecycle_created_${user._id}`,
+        type: 'lifecycle',
+        title: 'Lead / Account Created',
+        subtitle: `Source: ${sourceLabel}${user.leadQuality && user.leadQuality !== 'unknown' ? ` • Quality: ${user.leadQuality}` : ''}`,
+        timestamp: user.createdAt,
+        agentName: 'System',
+        status: 'created',
+        details: {
+          source: sourceLabel,
+          leadQuality: user.leadQuality
+        }
+      });
     }
-    const callLogs = await CallLog.find(callQuery)
-      .populate('agentId', 'firstName lastName')
-      .sort({ createdAt: -1 })
-      .limit(30);
 
+    // CRM Stage milestones (LeadStageEvent)
+    for (const ev of stageEvents) {
+      const agentName = ev.agent
+        ? `${ev.agent.firstName || ''} ${ev.agent.lastName || ''}`.trim()
+        : 'System';
+      timelineItems.push({
+        id: `stage_${ev._id}`,
+        type: 'stage',
+        title: `Stage: ${ev.stage}`,
+        subtitle: ev.dispositionReason
+          ? `Reason: ${ev.dispositionReason}`
+          : (ev.metadata?.salesStatus ? `Triggered by status: ${ev.metadata.salesStatus}` : 'CRM lifecycle milestone'),
+        timestamp: ev.changedAt || ev.createdAt,
+        agentName: agentName || 'System',
+        status: ev.stage,
+        details: {
+          stage: ev.stage,
+          dispositionReason: ev.dispositionReason,
+          capiSent: ev.capiSent,
+          metadata: ev.metadata
+        }
+      });
+    }
+
+    // Calls
     for (const call of callLogs) {
+      const dur = call.durationSeconds || 0;
+      const mins = Math.floor(dur / 60);
+      const secs = dur % 60;
+      const durText = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
       timelineItems.push({
         id: `call_${call._id}`,
         type: 'call',
-        title: `${call.direction === 'inbound' ? '📥 Inbound Call' : '📤 Outbound Call'} (${call.status.toUpperCase()})`,
-        subtitle: `Duration: ${call.durationSeconds || 0}s ${call.userDisposition ? `• Disposition: ${call.userDisposition}` : ''}`,
+        title: `${call.direction === 'inbound' ? 'Inbound Call' : 'Outbound Call'} (${(call.status || 'unknown').toUpperCase()})`,
+        subtitle: `Duration: ${durText}${call.userDisposition ? ` • Disposition: ${call.userDisposition}` : ''}`,
         timestamp: call.createdAt,
         agentName: call.agentId ? `${call.agentId.firstName || ''} ${call.agentId.lastName || ''}`.trim() : 'System',
         recordingUrl: call.recordingUrl || null,
         status: call.status,
         details: {
           direction: call.direction,
-          duration: call.durationSeconds,
+          duration: dur,
           disposition: call.userDisposition,
           followUpDate: call.followUpDate,
-          notes: call.notes || call.callSummary,
-          raw: call
+          notes: call.notes || call.callSummary
         }
       });
     }
 
-    // 3. Fetch WhatsApp Messages
-    const contactQuery = cleanPhone ? { phone: { $in: phoneVariants } } : null;
-    if (contactQuery) {
-      const contact = await Contact.findOne(contactQuery);
-      if (contact) {
-        const conversation = await Conversation.findOne({ contactId: contact._id });
-        if (conversation) {
-          const messages = await Message.find({ conversationId: conversation._id })
-            .populate('sentBy', 'firstName lastName')
-            .sort({ createdAt: -1 })
-            .limit(30);
-
-          for (const msg of messages) {
-            timelineItems.push({
-              id: `msg_${msg._id}`,
-              type: 'whatsapp',
-              title: `${msg.direction === 'incoming' ? '💬 Incoming WhatsApp' : '✉️ Outgoing WhatsApp'} (${msg.status})`,
-              subtitle: msg.content || (msg.mediaUrl ? `[Attachment: ${msg.type}]` : ''),
-              timestamp: msg.createdAt,
-              agentName: msg.sentBy ? `${msg.sentBy.firstName || ''} ${msg.sentBy.lastName || ''}`.trim() : (msg.direction === 'incoming' ? 'Customer' : 'Bot / WABA'),
-              mediaUrl: msg.mediaUrl || null,
-              status: msg.status,
-              details: {
-                direction: msg.direction,
-                messageType: msg.type,
-                raw: msg
-              }
-            });
-          }
+    // WhatsApp Messages
+    for (const msg of messages) {
+      timelineItems.push({
+        id: `msg_${msg._id}`,
+        type: 'whatsapp',
+        title: `${msg.direction === 'incoming' ? 'Incoming WhatsApp' : 'Outgoing WhatsApp'} (${msg.status || 'sent'})`,
+        subtitle: msg.content || (msg.mediaUrl ? `[Attachment: ${msg.type || 'media'}]` : ''),
+        timestamp: msg.createdAt,
+        agentName: msg.sentBy
+          ? `${msg.sentBy.firstName || ''} ${msg.sentBy.lastName || ''}`.trim()
+          : (msg.direction === 'incoming' ? 'Customer' : 'Bot / WABA'),
+        mediaUrl: msg.mediaUrl || null,
+        status: msg.status,
+        details: {
+          direction: msg.direction,
+          messageType: msg.type
         }
-      }
+      });
     }
 
-    // 4. Fetch Notes History
+    // Notes, Status Changes & Agent Assignments
     if (user && Array.isArray(user.notesHistory)) {
       for (const [idx, note] of user.notesHistory.entries()) {
+        const noteType = note.type || 'general';
+        let itemType = 'note';
+        let defaultTitle = 'Internal Note';
+        if (noteType === 'status_change') {
+          itemType = 'status_change';
+          defaultTitle = 'Status Updated';
+        } else if (noteType === 'assignment') {
+          itemType = 'assignment';
+          defaultTitle = 'Agent Assignment';
+        }
+
         timelineItems.push({
           id: `note_${user._id}_${idx}`,
-          type: 'note',
-          title: `📝 ${note.title || 'Internal Note'}`,
+          type: itemType,
+          title: note.title || defaultTitle,
           subtitle: note.note || '',
           timestamp: note.createdAt || user.updatedAt,
           agentName: note.author || note.adminName || 'Agent',
+          status: note.status || null,
           details: {
-            noteType: note.type || 'general',
-            raw: note
+            noteType,
+            priority: note.priority || 'medium',
+            status: note.status
           }
         });
       }
     }
 
-    // 5. Fetch Orders
-    const orderQuery = {};
-    if (user?._id) {
-      orderQuery.user = user._id;
-    } else if (cleanPhone) {
-      orderQuery['customer.phone'] = { $in: phoneVariants };
-    }
-
-    const orders = await Order.find(orderQuery)
-      .sort({ createdAt: -1 })
-      .limit(15);
-
+    // Orders
     for (const order of orders) {
       timelineItems.push({
         id: `order_${order._id}`,
         type: 'order',
-        title: `📦 Order #${order.orderId || order._id.toString().slice(-6)} (₹${order.totalAmount || 0})`,
-        subtitle: `Status: ${order.orderStatus || 'Pending'} • Payment: ${order.paymentMethod || 'COD'}`,
+        title: `Order #${order.orderId || order._id.toString().slice(-6)} (₹${order.totalAmount || 0})`,
+        subtitle: `Status: ${order.orderStatus || 'Pending'} • Payment: ${order.paymentMethod || 'COD'} (${order.paymentStatus || 'Pending'})`,
         timestamp: order.createdAt,
+        agentName: 'Order System',
         status: order.orderStatus,
         details: {
           orderId: order.orderId,
           total: order.totalAmount,
-          itemCount: order.items?.length || 0,
-          raw: order
+          paymentStatus: order.paymentStatus,
+          itemCount: order.items?.length || 0
         }
       });
     }
 
-    // 6. Fetch Telemetry Events (App Activity)
-    const eventIdentifiers = [
-      ...(cleanPhone ? [cleanPhone, `+91${cleanPhone}`, `91${cleanPhone}`] : []),
-      ...(user?._id ? [user._id.toString()] : []),
-      ...(user?.email ? [user.email] : [])
-    ];
+    // Estimates / Quotations
+    for (const est of estimates) {
+      const creatorName = est.createdBy
+        ? `${est.createdBy.firstName || ''} ${est.createdBy.lastName || ''}`.trim()
+        : 'Sales Team';
+      timelineItems.push({
+        id: `estimate_${est._id}`,
+        type: 'estimate',
+        title: `Estimate #${est.estimateNo} (₹${est.grandTotal || 0})`,
+        subtitle: `Status: ${(est.status || 'draft').toUpperCase()} • Items: ${est.items?.length || 0}`,
+        timestamp: est.createdAt,
+        agentName: creatorName || 'Sales Team',
+        status: est.status,
+        details: {
+          estimateNo: est.estimateNo,
+          grandTotal: est.grandTotal,
+          totalQty: est.totalQty
+        }
+      });
+    }
 
-    if (eventIdentifiers.length > 0) {
-      const events = await Event.find({
-        $or: [
-          { user: { $in: eventIdentifiers } },
-          { 'payload.targetUserId': { $in: eventIdentifiers } },
-          { 'payload.targetPhone': { $in: eventIdentifiers } }
-        ]
-      })
-        .sort({ timestamp: -1 })
-        .limit(50)
-        .lean();
-
-      for (const ev of events) {
-        timelineItems.push({
-          id: `event_${ev._id}`,
-          type: 'telemetry',
-          title: `⚡ App Event: ${ev.eventType ? ev.eventType.replace(/_/g, ' ').toUpperCase() : 'User Activity'}`,
-          subtitle: ev.details || ev.description || '',
-          timestamp: ev.timestamp || ev.createdAt,
-          details: {
-            eventType: ev.eventType,
-            raw: ev
-          }
-        });
-      }
+    // App Telemetry Events
+    for (const ev of appEvents) {
+      timelineItems.push({
+        id: `event_${ev._id}`,
+        type: 'telemetry',
+        title: `App Event: ${ev.eventType ? ev.eventType.replace(/_/g, ' ').toUpperCase() : 'User Activity'}`,
+        subtitle: ev.details || ev.description || '',
+        timestamp: ev.timestamp || ev.createdAt,
+        agentName: 'Mobile App',
+        details: {
+          eventType: ev.eventType
+        }
+      });
     }
 
     // Sort all aggregated items strictly chronologically (newest first)
     timelineItems.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+    // Compute counts & latest-activity summary for admin visibility
+    const counts = {
+      total: timelineItems.length,
+      stage: 0,
+      status_change: 0,
+      assignment: 0,
+      call: 0,
+      whatsapp: 0,
+      order: 0,
+      estimate: 0,
+      note: 0,
+      telemetry: 0,
+      lifecycle: 0
+    };
+    for (const item of timelineItems) {
+      if (Object.prototype.hasOwnProperty.call(counts, item.type)) {
+        counts[item.type] += 1;
+      }
+    }
+
+    const latestItem = timelineItems[0] || null;
+    const assignedAgentName = user?.assignedAgent
+      ? `${user.assignedAgent.firstName || ''} ${user.assignedAgent.lastName || ''}`.trim()
+      : null;
 
     res.json({
       success: true,
@@ -219,8 +355,28 @@ const getCustomerTimeline = async (req, res) => {
           phone: user.phoneNumber || user.phone,
           preferredLanguage: user.preferredLanguage || 'en',
           kycStatus: user.kycStatus,
+          currentStage: user.currentStage || 'New',
+          status: user.status || 'prospect',
+          kycApprovedAt: user.kycApprovedAt || null,
+          firstOrderAt: user.firstOrderAt || null,
+          createdAt: user.createdAt || null,
           assignedAgent: user.assignedAgent
         } : null,
+        summary: {
+          currentStage: user?.currentStage || 'New',
+          salesStatus: user?.status || 'prospect',
+          kycStatus: user?.kycStatus || 'pending',
+          assignedAgentName,
+          latestActivity: latestItem ? {
+            id: latestItem.id,
+            type: latestItem.type,
+            title: latestItem.title,
+            subtitle: latestItem.subtitle,
+            timestamp: latestItem.timestamp,
+            agentName: latestItem.agentName
+          } : null,
+          counts
+        },
         timeline: timelineItems
       }
     });
