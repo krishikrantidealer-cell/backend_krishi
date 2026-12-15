@@ -582,7 +582,9 @@ class OrderService {
       if (filters.startDate) query.placedAt.$gte = new Date(filters.startDate);
       if (filters.endDate) {
         const end = new Date(filters.endDate);
-        end.setHours(23, 59, 59, 999);
+        if (!String(filters.endDate).includes('T')) {
+          end.setHours(23, 59, 59, 999);
+        }
         query.placedAt.$lte = end;
       }
     }
