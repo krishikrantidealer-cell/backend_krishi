@@ -84,7 +84,7 @@ class OrderAdminWhatsAppService {
       const addressLine = addressParts.length > 0 ? addressParts.join(',') : '-';
 
       const items = Array.isArray(order.items) ? order.items : [];
-      const productLines = items.map((item, idx) => {
+      const productLines = items.map((item) => {
         const title = (item.title || 'Product').trim();
         const variantStr = (item.variant && item.variant !== 'Standard')
           ? item.variant
@@ -92,12 +92,12 @@ class OrderAdminWhatsAppService {
         const qty = Number(item.quantity || 1);
         const unitPrice = Number(item.price || 0);
         const lineTotal = Math.round(unitPrice * qty);
-        return `${idx + 1}) ${title} - ${variantStr} x ${qty} Nos @ ${Math.round(unitPrice)} = ${_formatIndianNumber(lineTotal)}`;
+        return `${title} - ${variantStr} x ${qty} Nos @ ${Math.round(unitPrice)} = ${_formatIndianNumber(lineTotal)}`;
       });
 
       if (Array.isArray(order.freeItems) && order.freeItems.length > 0) {
-        order.freeItems.forEach((f, idx) => {
-          productLines.push(`${items.length + idx + 1}) ${f.name || 'Free Item'} (Free) x ${f.quantity || 1} Nos = 0`);
+        order.freeItems.forEach((f) => {
+          productLines.push(`${f.name || 'Free Item'} (Free) x ${f.quantity || 1} Nos = 0`);
         });
       }
 
@@ -114,28 +114,67 @@ class OrderAdminWhatsAppService {
       const shortOrderId = order.orderId || (order._id ? order._id.toString().slice(-6).toUpperCase() : 'ORDER');
       const sanitizeVar = (val) => String(val ?? '-').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim() || '-';
 
-      const bodyValues = [
+      const itemSlots = [
+        productLines[0] || '—',
+        productLines[1] || '—',
+        productLines[2] || '—',
+        productLines[3] || '—',
+        productLines.length > 5
+          ? productLines.slice(4).join(' | ')
+          : (productLines[4] || '—')
+      ].map(sanitizeVar);
+
+      const paymentSummary = sanitizeVar(
+        `Total: ₹${_formatIndianNumber(totalAmount)} | Paid: ₹${_formatIndianNumber(payAmount)} | COD: ₹${_formatIndianNumber(codAmount)}`
+      );
+      const salesAttribution = sanitizeVar(
+        `Sales: ${salesDisplay} | ${customerKind} : ${channelType} — ${_ordinal(orderCount)} order [ ${orderSource} ]`
+      );
+
+      const v4BodyValues = [
         sanitizeVar(shortOrderId),
         sanitizeVar(customerName),
         sanitizeVar(mobile),
         sanitizeVar(addressLine),
-        sanitizeVar(productLines.join(' | ')),
-        sanitizeVar(`Total: ₹${_formatIndianNumber(totalAmount)} | Paid: ₹${_formatIndianNumber(payAmount)} | COD: ₹${_formatIndianNumber(codAmount)}`),
-        sanitizeVar(`Sales: ${salesDisplay} | ${customerKind} : ${channelType} - ${_ordinal(orderCount)} order * [ ${orderSource} ]`)
+        ...itemSlots,
+        paymentSummary,
+        salesAttribution
       ];
 
-      const templateName = process.env.ORDER_ALERT_WA_TEMPLATE || 'new_order_alert_v3';
+      const templateName = process.env.ORDER_ALERT_WA_TEMPLATE || 'new_order_alert_v4';
       const mainAcc = accountsConfig.main || {};
-      const res = await myoperatorService.sendMessage({
+      let res = await myoperatorService.sendMessage({
         phone: targetPhone,
         countryCode: '91',
         type: 'template',
         templateName,
         languageCode: 'en',
-        bodyValues,
+        bodyValues: v4BodyValues,
         activeWabaPhoneNumberId: mainAcc.wabaPhoneNumberId,
         activeCompanyId: mainAcc.companyId
       });
+
+      if (!res && templateName === 'new_order_alert_v4') {
+        const v3BodyValues = [
+          sanitizeVar(shortOrderId),
+          sanitizeVar(customerName),
+          sanitizeVar(mobile),
+          sanitizeVar(addressLine),
+          sanitizeVar(productLines.map((l, i) => `${i + 1}) ${l}`).join(' | ')),
+          paymentSummary,
+          salesAttribution
+        ];
+        res = await myoperatorService.sendMessage({
+          phone: targetPhone,
+          countryCode: '91',
+          type: 'template',
+          templateName: 'new_order_alert_v3',
+          languageCode: 'en',
+          bodyValues: v3BodyValues,
+          activeWabaPhoneNumberId: mainAcc.wabaPhoneNumberId,
+          activeCompanyId: mainAcc.companyId
+        });
+      }
 
       console.log(`[OrderAdminWA] ✅ Order ${order.orderId} template (${templateName}) alert dispatched to +91${targetPhone}`, res ? '(OK)' : '(empty response)');
       return res;
