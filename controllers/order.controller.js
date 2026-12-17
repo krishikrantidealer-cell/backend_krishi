@@ -1015,12 +1015,14 @@ exports.adminCreateOrder = async (req, res, next) => {
       console.error('[Sheets] Failed to append new admin-created order:', sheetErr.message);
     }
 
-    // Non-blocking notification to dealer (WhatsApp & Push)
+    // Non-blocking notification to dealer (WhatsApp & Push) and Admin Order Alert (+91 9098544263)
     const whatsappAutomationService = require('../services/whatsappAutomation.service');
+    const orderAdminWhatsappService = require('../services/orderAdminWhatsapp.service');
     const User = require('../models/User');
     User.findById(userId).then(user => {
       if (user) whatsappAutomationService.notifyOrderConfirmation(user, order).catch(err => console.error("WA Admin Order Err:", err));
     });
+    orderAdminWhatsappService.notifyNewOrder(order).catch(err => console.error("WA Admin Alert Err:", err));
 
     notificationService.sendUtilityNotification(
       userId,

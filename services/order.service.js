@@ -103,6 +103,7 @@ class OrderService {
         whatsappService.notifyOrderSuccessToUser(order, user);
       }
     }).catch(() => {});
+    require('./orderAdminWhatsapp.service').notifyNewOrder(order).catch(() => {});
 
     return order;
   }
@@ -383,6 +384,9 @@ class OrderService {
     );
     whatsappService.notifyOrderSuccessToUser(order, user).catch(err =>
       console.error('[WhatsApp] Failed to send user notification:', err.message)
+    );
+    require('./orderAdminWhatsapp.service').notifyNewOrder(order).catch(err =>
+      console.error('[OrderAdminWA] Failed to send admin alert:', err.message)
     );
 
     // Invalidate analytics caches
