@@ -92,12 +92,12 @@ class OrderAdminWhatsAppService {
         const qty = Number(item.quantity || 1);
         const unitPrice = Number(item.price || 0);
         const lineTotal = Math.round(unitPrice * qty);
-        return `${idx + 1})${title} - ${variantStr} x ${qty} Nos - ${Math.round(unitPrice)} = ${lineTotal}`;
+        return `${idx + 1}) ${title} — ${variantStr} × ${qty} Nos @ ₹${Math.round(unitPrice)} = *₹${_formatIndianNumber(lineTotal)}*`;
       });
 
       if (Array.isArray(order.freeItems) && order.freeItems.length > 0) {
         order.freeItems.forEach((f, idx) => {
-          productLines.push(`${items.length + idx + 1})${f.name || 'Free Item'} (Free) x ${f.quantity || 1} Nos = 0`);
+          productLines.push(`${items.length + idx + 1}) ${f.name || 'Free Item'} (Free) × ${f.quantity || 1} Nos = *₹0*`);
         });
       }
 
@@ -111,21 +111,25 @@ class OrderAdminWhatsAppService {
         ? 'B2B'
         : 'B2C';
       const orderSource = (order.source || 'app').trim();
+      const shortOrderId = order.orderId || (order._id ? order._id.toString().slice(-6).toUpperCase() : '');
 
       const message = [
-        `Customer Name - ${customerName}`,
-        `Mobile - ${mobile}`,
-        `Address - ${addressLine}`,
+        `🛒 *New Order Received*${shortOrderId ? ` (#${shortOrderId})` : ''}`,
         '',
-        'Products Name -',
+        `👤 *Customer Name:* ${customerName}`,
+        `📱 *Mobile:* ${mobile}`,
+        `📍 *Address:* ${addressLine}`,
+        '',
+        '📦 *Products Name:*',
         productLines.join('\n\n'),
         '',
-        `Total Amount = ${_formatIndianNumber(totalAmount)}`,
-        `Pay Amount = ${Math.round(payAmount)}`,
-        `COD Amount = ${Math.round(codAmount)}`,
+        '💰 *Payment Summary*',
+        `• *Total Amount:* ₹${_formatIndianNumber(totalAmount)}`,
+        `• *Pay Amount:* ₹${_formatIndianNumber(payAmount)}`,
+        `• *COD Amount:* ₹${_formatIndianNumber(codAmount)}`,
         '',
-        `Sales - ${salesDisplay}`,
-        `${customerKind} : ${channelType} - ${_ordinal(orderCount)} order * [ ${orderSource}]`
+        `🧑‍💼 *Sales:* ${salesDisplay}`,
+        `🏷️ *${customerKind}* : ${channelType} — ${_ordinal(orderCount)} order * [ ${orderSource} ]`
       ].join('\n');
 
       const mainAcc = accountsConfig.main || {};
