@@ -154,6 +154,7 @@ async function processLeadFields(fieldData, createdTime = null, metaMeta = {}) {
   let pincode = '';
   let isHindiForm = false;
   const allFormAnswers = [];
+  const answerValues = [];
 
   for (const field of fieldData) {
     const rawKey = field.name || '';
@@ -163,6 +164,7 @@ async function processLeadFields(fieldData, createdTime = null, metaMeta = {}) {
     if (!val) continue;
 
     allFormAnswers.push(`${rawKey}: ${val}`);
+    answerValues.push(val);
 
     // Check if Hindi text is present in key or value
     if (/[\u0900-\u097F]/.test(rawKey) || /[\u0900-\u097F]/.test(val)) {
@@ -243,7 +245,7 @@ async function processLeadFields(fieldData, createdTime = null, metaMeta = {}) {
     ? `📋 Meta Lead Form Submission:\n${allFormAnswers.map(a => `• ${a}`).join('\n')}`
     : '';
 
-  const qualityInfo = attributionService.classifyLeadQuality(allFormAnswers, businessType);
+  const qualityInfo = attributionService.classifyLeadQuality(answerValues, businessType);
 
   await createOrUpdateProspectUser({
     phoneNumber,

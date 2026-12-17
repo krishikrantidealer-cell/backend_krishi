@@ -57,11 +57,20 @@ class AttributionService {
    * Classify lead quality from Meta Lead Form answers (per Nov 2026 Audit Plan).
    */
   classifyLeadQuality(formAnswers = [], businessType = '') {
-    const joined = [
-      businessType,
-      ...(Array.isArray(formAnswers) ? formAnswers : Object.values(formAnswers || {}))
-    ]
-      .join(' ')
+    const rawList = Array.isArray(formAnswers)
+      ? formAnswers
+      : Object.values(formAnswers || {});
+    // Strip optional "Question: Answer" / "• Question: Answer" prefixes so question text never triggers false Multi-select
+    const cleanedAnswers = rawList.flatMap((entry) =>
+      String(entry || '')
+        .split('\n')
+        .map((line) => line.replace(/^•\s*[^:]+:\s*/, '').replace(/^[^:]+:\s*/, '').trim())
+        .filter(Boolean)
+    );
+    const sourceText = businessType && businessType.trim().length > 0
+      ? businessType
+      : cleanedAnswers.join(' ');
+    const joined = sourceText
       .replace(/_/g, ' ')
       .toLowerCase();
 
