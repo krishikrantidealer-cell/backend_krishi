@@ -136,7 +136,12 @@ class OrderAdminWhatsAppService {
       ];
 
       const templateName = process.env.ORDER_ALERT_WA_TEMPLATE || 'new_order_alert_v5';
+      const fromNumber = (process.env.ORDER_ALERT_WA_FROM_NUMBER || '7316917267').trim();
       const mainAcc = accountsConfig.main || {};
+      const senderAcc =
+        (accountsConfig.agents || []).find((a) => a.whatsappNumber === fromNumber || a.did === fromNumber) ||
+        mainAcc;
+
       let res = await myoperatorService.sendMessage({
         phone: targetPhone,
         countryCode: '91',
@@ -144,9 +149,13 @@ class OrderAdminWhatsAppService {
         templateName,
         languageCode: 'en',
         bodyValues,
-        activeWabaPhoneNumberId: mainAcc.wabaPhoneNumberId,
-        activeCompanyId: mainAcc.companyId
+        forceAccount: senderAcc,
+        activeWabaPhoneNumberId: senderAcc.wabaPhoneNumberId,
+        activeCompanyId: senderAcc.companyId
       });
+
+      let usedTemplate = templateName;
+      let usedFromNumber = senderAcc.whatsappNumber || fromNumber;
 
       if (!res && templateName === 'new_order_alert_v5') {
         res = await myoperatorService.sendMessage({
@@ -156,12 +165,15 @@ class OrderAdminWhatsAppService {
           templateName: 'new_order_alert_v3',
           languageCode: 'en',
           bodyValues,
+          forceAccount: mainAcc,
           activeWabaPhoneNumberId: mainAcc.wabaPhoneNumberId,
           activeCompanyId: mainAcc.companyId
         });
+        usedTemplate = 'new_order_alert_v3 (fallback)';
+        usedFromNumber = mainAcc.whatsappNumber || '7316917246';
       }
 
-      console.log(`[OrderAdminWA] ✅ Order ${order.orderId} template (${templateName}) alert dispatched to +91${targetPhone}`, res ? '(OK)' : '(empty response)');
+      console.log(`[OrderAdminWA] ✅ Order ${order.orderId} template (${usedTemplate}) from ${usedFromNumber} alert dispatched to +91${targetPhone}`, res ? '(OK)' : '(empty response)');
       return res;
     } catch (err) {
       console.error(`[OrderAdminWA] ❌ Failed to send order alert for ${order?.orderId}:`, err.response?.data || err.message);

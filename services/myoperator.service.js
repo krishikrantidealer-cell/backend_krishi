@@ -40,7 +40,7 @@ class MyOperatorService {
   /**
    * Send WhatsApp Message via MyOperator WABA Public API (/chat/messages)
    */
-  async sendMessage({ agentId, assignedAgentId, activeWabaPhoneNumberId, activeCompanyId, lastIncomingMessageAt, phone, countryCode = '91', type = 'Text', textBody = '', templateName = '', languageCode = 'en', bodyValues = [], mediaUrl = '', mediaType = 'Image', contextMessageId = '', replyToMessageId = '' }) {
+  async sendMessage({ agentId, assignedAgentId, activeWabaPhoneNumberId, activeCompanyId, forceAccount = null, lastIncomingMessageAt, phone, countryCode = '91', type = 'Text', textBody = '', templateName = '', languageCode = 'en', bodyValues = [], mediaUrl = '', mediaType = 'Image', contextMessageId = '', replyToMessageId = '' }) {
     if (!this.wabaKey) {
       console.warn('[MyOperator WABA] API Key missing. Check MYOPERATOR_WABA_KEY env var.');
       return null;
@@ -80,7 +80,11 @@ class MyOperatorService {
       let targetWabaKey;
       let targetCompanyId;
 
-      if (isTemplate) {
+      if (forceAccount?.wabaPhoneNumberId && forceAccount?.wabaKey && forceAccount?.companyId) {
+        targetPhoneNumId = forceAccount.wabaPhoneNumberId;
+        targetWabaKey = forceAccount.wabaKey;
+        targetCompanyId = forceAccount.companyId;
+      } else if (isTemplate) {
         let matchedAccount = null;
         try {
           const WhatsAppTemplate = require('../models/WhatsAppTemplate');
