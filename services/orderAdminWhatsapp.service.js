@@ -125,7 +125,7 @@ class OrderAdminWhatsAppService {
         `Sales: ${salesDisplay} | ${customerKind} : ${channelType} — ${_ordinal(orderCount)} order [ ${orderSource} ]`
       );
 
-      const bodyValues = [
+      const v5BodyValues = [
         sanitizeVar(shortOrderId),
         sanitizeVar(customerName),
         sanitizeVar(mobile),
@@ -135,40 +135,55 @@ class OrderAdminWhatsAppService {
         salesAttribution
       ];
 
-      const templateName = process.env.ORDER_ALERT_WA_TEMPLATE || 'new_order_alert_v5';
       const fromNumber = (process.env.ORDER_ALERT_WA_FROM_NUMBER || '7316917267').trim();
       const mainAcc = accountsConfig.main || {};
       const senderAcc =
         (accountsConfig.agents || []).find((a) => a.whatsappNumber === fromNumber || a.did === fromNumber) ||
         mainAcc;
 
-      let res = await myoperatorService.sendMessage({
-        phone: targetPhone,
-        countryCode: '91',
-        type: 'template',
-        templateName,
-        languageCode: 'en',
-        bodyValues,
-        forceAccount: senderAcc,
-        activeWabaPhoneNumberId: senderAcc.wabaPhoneNumberId,
-        activeCompanyId: senderAcc.companyId
-      });
-
-      let usedTemplate = templateName;
-      let usedFromNumber = senderAcc.whatsappNumber || fromNumber;
-
-      if (!res && templateName === 'new_order_alert_v5') {
-        res = await myoperatorService.sendMessage({
+      const sendWithAcc = (tplName, values, acc) =>
+        myoperatorService.sendMessage({
           phone: targetPhone,
           countryCode: '91',
           type: 'template',
-          templateName: 'new_order_alert_v3',
+          templateName: tplName,
           languageCode: 'en',
-          bodyValues,
-          forceAccount: mainAcc,
-          activeWabaPhoneNumberId: mainAcc.wabaPhoneNumberId,
-          activeCompanyId: mainAcc.companyId
+          bodyValues: values,
+          forceAccount: acc,
+          activeWabaPhoneNumberId: acc.wabaPhoneNumberId,
+          activeCompanyId: acc.companyId
         });
+
+      const defaultTemplate = process.env.ORDER_ALERT_WA_TEMPLATE || 'new_order_alert_v5';
+      const itemCount = productLines.length;
+      let res = null;
+      let usedTemplate = defaultTemplate;
+      let usedFromNumber = senderAcc.whatsappNumber || fromNumber;
+
+      if (!process.env.ORDER_ALERT_WA_TEMPLATE && itemCount >= 2 && itemCount <= 5) {
+        const countTemplate = `new_order_alert_${itemCount}items`;
+        const countBodyValues = [
+          sanitizeVar(shortOrderId),
+          sanitizeVar(customerName),
+          sanitizeVar(mobile),
+          sanitizeVar(addressLine),
+          ...productLines.map(sanitizeVar),
+          paymentSummary,
+          salesAttribution
+        ];
+        res = await sendWithAcc(countTemplate, countBodyValues, senderAcc);
+        if (res) {
+          usedTemplate = countTemplate;
+        }
+      }
+
+      if (!res) {
+        res = await sendWithAcc(defaultTemplate, v5BodyValues, senderAcc);
+        usedTemplate = defaultTemplate;
+      }
+
+      if (!res && defaultTemplate === 'new_order_alert_v5') {
+        res = await sendWithAcc('new_order_alert_v3', v5BodyValues, mainAcc);
         usedTemplate = 'new_order_alert_v3 (fallback)';
         usedFromNumber = mainAcc.whatsappNumber || '7316917246';
       }
